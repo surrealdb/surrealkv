@@ -2335,6 +2335,12 @@ impl LSMIterator for TableIterator<'_> {
 			return Ok(false);
 		}
 		self.exhausted = false;
+		if !self.lower_holds
+			&& !self.satisfies_lower_bound(InternalKey::user_key_from_encoded(target))
+		{
+			self.seek_to_first()?;
+			return Ok(self.is_valid());
+		}
 		self.seek_internal(target)?;
 
 		if !self.is_valid() || !self.satisfies_upper_bound(self.current_user_key()) {

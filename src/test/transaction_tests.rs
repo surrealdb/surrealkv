@@ -2797,3 +2797,37 @@ async fn concurrent_increments_among_disjoint_writers_lose_no_update() {
 	assert_eq!(n, incrementers * increments, "{conflicts} conflicts");
 	assert!(conflicts > 0, "the increments never overlapped, so nothing was tested");
 }
+
+#[test(tokio::test)]
+async fn range_seek_before_lower_bound_clamps_after_flush() {
+	let (store, _temp_dir) = create_store();
+
+	let mut txn = store.begin().unwrap();
+	txn.set(b"a", b"va").unwrap();
+	txn.set(b"b", b"vb").unwrap();
+	txn.set(b"c", b"vc").unwrap();
+	txn.set(b"d", b"vd").unwrap();
+	txn.commit().await.unwrap();
+
+	// Flush committed entries from memtable into an SSTable.
+	store.flush().unwrap();
+
+	// Seeking below lower bound `c` must clamp to `c`, not return `a`,
+	// and must not resurrect an uncommitted delete of `a`.
+	let mut txn = store.begin().unwrap();
+	txn.delete(b"a").unwrap();
+
+	{
+		let mut it = txn.range(b"c", b"e").unwrap();
+		assert!(it.seek(b"a").unwrap());
+		assert_eq!(it.key().user_key(), b"c");
+		assert_eq!(it.value().unwrap(), b"vc");
+	}
+
+	{
+		let mut it = txn.scan(b"c"..).unwrap();
+		assert!(it.seek(b"b").unwrap());
+		assert_eq!(it.key().user_key(), b"c");
+		assert_eq!(it.value().unwrap(), b"vc");
+	}
+}
