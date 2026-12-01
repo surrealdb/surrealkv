@@ -2797,3 +2797,39 @@ async fn concurrent_increments_among_disjoint_writers_lose_no_update() {
 	assert_eq!(n, incrementers * increments, "{conflicts} conflicts");
 	assert!(conflicts > 0, "the increments never overlapped, so nothing was tested");
 }
+
+#[test(tokio::test)]
+async fn inverted_range_bounds_return_empty_instead_of_panicking() {
+	let temp_dir = create_temp_directory();
+	let store =
+		TreeBuilder::new().with_path(temp_dir.path().to_path_buf()).with_versioning(true, 0).build().unwrap();
+
+	let mut txn = store.begin().unwrap();
+	txn.set(b"a", b"va").unwrap();
+	txn.set(b"m", b"vm").unwrap();
+	txn.set(b"z", b"vz").unwrap();
+	txn.commit().await.unwrap();
+	store.flush().unwrap();
+
+	let mut txn = store.begin().unwrap();
+	// Having an uncommitted write makes `write_set` non-empty, which triggers
+	// `BTreeMap::range` panic on inverted bounds (`start > end`).
+	txn.set(b"p", b"vp").unwrap();
+
+	let mut it = txn.range(b"z", b"a").unwrap();
+	assert!(!it.seek_first().unwrap());
+	assert!(!it.seek_last().unwrap());
+	drop(it);
+
+	let mut it = txn.scan(b"z"..b"a").unwrap();
+	assert!(!it.seek_first().unwrap());
+	drop(it);
+
+	let mut it = txn.scan(b"z"..=b"a").unwrap();
+	assert!(!it.seek_first().unwrap());
+	drop(it);
+
+	let mut it = txn.history(b"z", b"a").unwrap();
+	assert!(!it.seek_first().unwrap());
+	assert!(!it.seek_last().unwrap());
+}

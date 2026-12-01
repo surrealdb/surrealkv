@@ -1201,54 +1201,56 @@ impl Transaction {
 		// they cover, as a hard delete does for its key.
 		let pending_ranges = self.pending_range_deletes();
 
-		for (key, entry_list) in
-			self.write_set.range(start.as_slice().to_vec()..end.as_slice().to_vec())
-		{
-			// Every write of the transaction to the key is a version, oldest write first, but
-			// for those that another write of the same time supersedes
-			// (a write at the time of the commit is not one at the time it is reported at)
-			let superseded = Entry::superseded(entry_list, |entry| {
-				(entry.timestamp == Entry::COMMIT_TIME, entry.effective_timestamp())
-			});
-			let mut versions: Vec<&Entry> = Vec::new();
-			for (at, entry) in entry_list.iter().enumerate() {
-				let superseded =
-					superseded.as_ref().map_or(Superseded::Kept, |outcome| outcome[at]);
-				// A range delete of the transaction that came after the write hides it
-				if pending_ranges.iter().any(|(s, e, seqno)| {
-					*seqno > entry.seqno && key.as_slice() >= *s && key.as_slice() < *e
-				}) {
-					continue;
-				}
-				// Hard deletes wipe all history before them - track them separately. They are
-				// never returned (even with include_tombstones).
-				if entry.is_hard_delete() {
-					hard_delete_keys.insert(key.as_slice());
-					versions.clear();
-					continue;
-				}
-				// A replace is a version, and wipes the history before it
-				if entry.kind == InternalKeyKind::Replace {
-					hard_delete_keys.insert(key.as_slice());
-					versions.clear();
-				}
-				if superseded == Superseded::Kept {
-					versions.push(entry);
-				}
-			}
-			// Newest timestamp first, and the newest write first among those of one timestamp
-			versions.sort_by(|a, b| {
-				b.effective_timestamp().cmp(&a.effective_timestamp()).then(b.seqno.cmp(&a.seqno))
-			});
-			for entry in versions {
-				// Filter by timestamp range if specified
-				if let Some((ts_start, ts_end)) = opts.ts_range {
-					let timestamp = entry.effective_timestamp();
-					if timestamp < ts_start || timestamp > ts_end {
+		if start.as_slice() < end.as_slice() {
+			for (key, entry_list) in
+				self.write_set.range(start.as_slice().to_vec()..end.as_slice().to_vec())
+			{
+				// Every write of the transaction to the key is a version, oldest write first, but
+				// for those that another write of the same time supersedes
+				// (a write at the time of the commit is not one at the time it is reported at)
+				let superseded = Entry::superseded(entry_list, |entry| {
+					(entry.timestamp == Entry::COMMIT_TIME, entry.effective_timestamp())
+				});
+				let mut versions: Vec<&Entry> = Vec::new();
+				for (at, entry) in entry_list.iter().enumerate() {
+					let superseded =
+						superseded.as_ref().map_or(Superseded::Kept, |outcome| outcome[at]);
+					// A range delete of the transaction that came after the write hides it
+					if pending_ranges.iter().any(|(s, e, seqno)| {
+						*seqno > entry.seqno && key.as_slice() >= *s && key.as_slice() < *e
+					}) {
 						continue;
 					}
+					// Hard deletes wipe all history before them - track them separately. They are
+					// never returned (even with include_tombstones).
+					if entry.is_hard_delete() {
+						hard_delete_keys.insert(key.as_slice());
+						versions.clear();
+						continue;
+					}
+					// A replace is a version, and wipes the history before it
+					if entry.kind == InternalKeyKind::Replace {
+						hard_delete_keys.insert(key.as_slice());
+						versions.clear();
+					}
+					if superseded == Superseded::Kept {
+						versions.push(entry);
+					}
 				}
-				write_set_entries.push((key, entry));
+				// Newest timestamp first, and the newest write first among those of one timestamp
+				versions.sort_by(|a, b| {
+					b.effective_timestamp().cmp(&a.effective_timestamp()).then(b.seqno.cmp(&a.seqno))
+				});
+				for entry in versions {
+					// Filter by timestamp range if specified
+					if let Some((ts_start, ts_end)) = opts.ts_range {
+						let timestamp = entry.effective_timestamp();
+						if timestamp < ts_start || timestamp > ts_end {
+							continue;
+						}
+					}
+					write_set_entries.push((key, entry));
+				}
 			}
 		}
 
@@ -1905,21 +1907,24 @@ impl<'a> TransactionRangeIterator<'a> {
 
 		// Collect write-set entries for the range
 		let mut write_set_entries: Vec<(&'a Key, &'a Entry)> = Vec::new();
-		let ws_range = (
-			lower.map_or(Bound::Unbounded, Bound::Included),
-			upper.map_or(Bound::Unbounded, Bound::Excluded),
-		);
 		// A range delete of the write set can start before the range that is read
 		let ranges = tx.pending_range_deletes();
-		for (key, entry_list) in tx.write_set.range::<Key, _>(ws_range) {
-			if let Some(entry) = entry_list.last() {
-				// A range delete that came after the write hides it
-				if ranges.iter().any(|(start, end, seqno)| {
-					*seqno > entry.seqno && key.as_slice() >= *start && key.as_slice() < *end
-				}) {
-					continue;
+		let empty_range = matches!((&lower, &upper), (Some(l), Some(u)) if l >= u);
+		if !empty_range {
+			let ws_range = (
+				lower.map_or(Bound::Unbounded, Bound::Included),
+				upper.map_or(Bound::Unbounded, Bound::Excluded),
+			);
+			for (key, entry_list) in tx.write_set.range::<Key, _>(ws_range) {
+				if let Some(entry) = entry_list.last() {
+					// A range delete that came after the write hides it
+					if ranges.iter().any(|(start, end, seqno)| {
+						*seqno > entry.seqno && key.as_slice() >= *start && key.as_slice() < *end
+					}) {
+						continue;
+					}
+					write_set_entries.push((key, entry));
 				}
-				write_set_entries.push((key, entry));
 			}
 		}
 		let pending_ranges = ranges.into_iter().map(|(start, end, _)| (start, end)).collect();
