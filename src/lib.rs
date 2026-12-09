@@ -643,6 +643,21 @@ pub trait FilterPolicy: Send + Sync {
 
 	/// Creates a filter based on given keys
 	fn create_filter(&self, keys: &[Vec<u8>]) -> Vec<u8>;
+
+	/// Returns the hash this policy builds its filter from, when a filter
+	/// depends on each key only through that hash. A filter writer then keeps
+	/// four bytes per key instead of a copy of the key until the table is
+	/// finished. A policy that returns `Some` must implement
+	/// `create_filter_from_hashes`.
+	fn key_hash(&self, _key: &[u8]) -> Option<u32> {
+		None
+	}
+
+	/// Creates exactly the filter `create_filter` creates for the keys whose
+	/// `key_hash` values are given, in the same order.
+	fn create_filter_from_hashes(&self, _hashes: &[u32]) -> Vec<u8> {
+		unimplemented!("create_filter_from_hashes is required when key_hash returns Some")
+	}
 }
 
 use std::ops::Bound;
