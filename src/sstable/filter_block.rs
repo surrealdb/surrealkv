@@ -12,9 +12,13 @@ const FILTER_META_LENGTH: usize = 5; // 4bytes filter offsets length + 1bytes ba
 // is present in a set of keys.
 pub(crate) struct FilterBlockWriter {
 	policy: Arc<dyn FilterPolicy>, // The filter policy used to generate filters.
-	keys: Vec<Vec<u8>>,            // A collection of keys to be added to the filter.
-	filters: Vec<u8>,              // The generated filters.
-	filter_offsets: Vec<u32>,      // Offsets for each filter in the `filters` vector.
+	keys: Vec<Vec<u8>>,            // Keys for the next filter, for a policy without key_hash.
+	// Hashes for the next filter, for a policy with key_hash. A table has one
+	// filter for all its keys, so this holds four bytes per key of the table
+	// until it is finished, instead of a copy of every key.
+	hashes: Vec<u32>,
+	filters: Vec<u8>,         // The generated filters.
+	filter_offsets: Vec<u32>, // Offsets for each filter in the `filters` vector.
 }
 
 impl FilterBlockWriter {
@@ -23,6 +27,7 @@ impl FilterBlockWriter {
 		Self {
 			policy,
 			keys: vec![],
+			hashes: vec![],
 			filter_offsets: vec![],
 			filters: vec![],
 		}
@@ -30,8 +35,14 @@ impl FilterBlockWriter {
 
 	// Adds a key to the list of keys that will be included in the next filter.
 	pub(crate) fn add_key(&mut self, key: &[u8]) {
-		let key = Vec::from(key);
-		self.keys.push(key);
+		match self.policy.key_hash(key) {
+			Some(hash) => self.hashes.push(hash),
+			None => self.keys.push(Vec::from(key)),
+		}
+	}
+
+	fn has_pending_keys(&self) -> bool {
+		!self.keys.is_empty() || !self.hashes.is_empty()
 	}
 
 	// Starts a new block at a given offset. This may trigger the generation of a
@@ -51,14 +62,22 @@ impl FilterBlockWriter {
 	// vector.
 	fn generate_filter(&mut self) {
 		self.filter_offsets.push(self.filters.len() as u32); // Record the current filter's offset.
-		if self.keys.is_empty() {
+		if !self.has_pending_keys() {
 			return; // If there are no keys, do not generate a filter.
 		};
+		// A policy either hashes every key or none.
+		assert!(self.keys.is_empty() || self.hashes.is_empty());
 
-		let filter = self.policy.create_filter(&self.keys); // Generate the filter using the policy.
+		let filter = if self.hashes.is_empty() {
+			self.policy.create_filter(&self.keys)
+		} else {
+			self.policy.create_filter_from_hashes(&self.hashes)
+		};
 		self.filters.extend(filter); // Append the generated filter to the filters vector.
 
-		self.keys.clear(); // Clear the keys, as they are now included in a filter.
+		// Release the memory, as these keys are now included in a filter.
+		self.keys = vec![];
+		self.hashes = vec![];
 	}
 
 	// Returns the name of the filter policy.
@@ -69,7 +88,7 @@ impl FilterBlockWriter {
 	// Finalizes the filter block, returning the complete set of filters and their
 	// offsets.
 	pub(crate) fn finish(mut self) -> Vec<u8> {
-		if !self.keys.is_empty() {
+		if self.has_pending_keys() {
 			self.generate_filter(); // Generate a final filter for any remaining keys.
 		};
 
@@ -348,5 +367,60 @@ mod tests {
 		// Should not find keys that weren't added (with high probability)
 		assert!(!r.may_contain("missing".as_bytes(), 0));
 		assert!(!r.may_contain("nothere".as_bytes(), 0));
+	}
+
+	// The same policy without key_hash: the writer keeps copies of the keys.
+	struct KeysOnly(LevelDBBloomFilter);
+
+	impl FilterPolicy for KeysOnly {
+		fn name(&self) -> &str {
+			self.0.name()
+		}
+
+		fn may_contain(&self, filter: &[u8], key: &[u8]) -> bool {
+			self.0.may_contain(filter, key)
+		}
+
+		fn create_filter(&self, keys: &[Vec<u8>]) -> Vec<u8> {
+			self.0.create_filter(keys)
+		}
+	}
+
+	#[test]
+	fn test_hashed_keys_write_the_same_block_as_copied_keys() {
+		let hashed: Arc<dyn FilterPolicy> = Arc::new(LevelDBBloomFilter::new(10));
+		let copied: Arc<dyn FilterPolicy> = Arc::new(KeysOnly(LevelDBBloomFilter::new(10)));
+		assert!(hashed.key_hash(b"k").is_some() && copied.key_hash(b"k").is_none());
+		let keys: Vec<Vec<u8>> =
+			(0..20_000).map(|i| format!("/*ns\0*db\0*tb\0*{i:08}").into_bytes()).collect();
+
+		// One filter for the whole table, as TableWriter writes it.
+		let write = |policy: &Arc<dyn FilterPolicy>| {
+			let mut w = FilterBlockWriter::new(Arc::clone(policy));
+			w.start_block(0);
+			for key in &keys {
+				w.add_key(key);
+			}
+			w.finish()
+		};
+		let block = write(&hashed);
+		assert_eq!(block, write(&copied));
+		let r = FilterBlockReader::new(block, Arc::clone(&hashed));
+		assert!(keys.iter().all(|key| r.may_contain(key, 0)));
+
+		// Several filters, including an empty one.
+		let write_blocks = |policy: &Arc<dyn FilterPolicy>| {
+			let mut w = FilterBlockWriter::new(Arc::clone(policy));
+			for (offset, chunk) in
+				[(0, &keys[..100]), (3100, &keys[100..150]), (9000, &keys[150..])]
+			{
+				w.start_block(offset);
+				for key in chunk {
+					w.add_key(key);
+				}
+			}
+			w.finish()
+		};
+		assert_eq!(write_blocks(&hashed), write_blocks(&copied));
 	}
 }
