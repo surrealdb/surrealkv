@@ -87,7 +87,7 @@ fn retired(entry: &CommitEntry, taken: u64) -> bool {
 }
 
 impl Writers {
-	fn iter(&self) -> impl Iterator<Item = &Arc<CommitEntry>> {
+	fn iter(&self) -> impl DoubleEndedIterator<Item = &Arc<CommitEntry>> {
 		let (one, many) = match self {
 			Self::One(entry) => (Some(entry), &[][..]),
 			Self::Many(writers) => (None, &writers[..]),
@@ -220,14 +220,14 @@ impl WriteIndex {
 			for other in [&shard.current, &shard.previous]
 				.into_iter()
 				.filter_map(|g| g.get(&hash))
-				.flat_map(Writers::iter)
+				// Under a long pin a hot key accumulates many old writers. Check the
+				// newest insertions first and compare key bytes only for candidates.
+				// Insertion order is not claim order, so never stop at the window.
+				.flat_map(|writers| writers.iter().rev())
 			{
-				if !other.writes(key) {
-					continue;
-				}
 				match other.seq() {
-					UNCLAIMED => unclaimed.push(Arc::clone(other)),
-					s if in_window(s, other) => return true,
+					UNCLAIMED if other.writes(key) => unclaimed.push(Arc::clone(other)),
+					s if in_window(s, other) && other.writes(key) => return true,
 					_ => {}
 				}
 			}
@@ -322,6 +322,24 @@ mod tests {
 		record(&index, &aborted, 7, 0);
 		aborted.abort();
 		assert!(!at(8, 10, 4));
+	}
+
+	#[test]
+	fn hot_key_validation_cannot_stop_at_an_older_claim() {
+		let index = WriteIndex::new();
+		let key = b"hot".to_vec();
+		let keys = std::slice::from_ref(&key);
+		let delayed = entry(keys);
+		index.insert(&delayed, 0);
+		for seq in 1..=512 {
+			let old = entry(keys);
+			record(&index, &old, seq, 0);
+			old.make_visible(seq);
+		}
+		delayed.set_seq(513);
+		assert!(conflicts(&index, keys, 514, 512, 512));
+		delayed.abort();
+		assert!(!conflicts(&index, keys, 514, 512, 512));
 	}
 
 	/// A writer that recorded its keys and has not stored its sequence yet is judged by the
