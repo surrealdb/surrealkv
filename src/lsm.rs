@@ -37,6 +37,7 @@ use crate::wal::recovery::{
 	WalDamage,
 	WalRecoveryReport,
 };
+use crate::wal::replay::ReplayTable;
 use crate::wal::tail::{self, TailCheck, TailEnd};
 use crate::wal::{self, cleanup_old_segments_for_in, list_segment_ids_in, Wal, WalManager};
 use crate::{
@@ -46,7 +47,6 @@ use crate::{
 	Error,
 	FilterPolicy,
 	Key,
-	LSMIterator,
 	Options,
 	VLogChecksumLevel,
 	Value,
@@ -1073,30 +1073,6 @@ impl CoreInner {
 		progress: &mut DirectL0Progress,
 	) -> Result<Arc<Table>> {
 		let table_file_path = self.opts.sstable_file_path(table_id);
-		let mut range_deletions = Vec::new();
-		let mut point_entries = Vec::new();
-
-		// The values are borrowed from the batch, not copied: a batch that takes this path is
-		// larger than a memtable, and a second copy of its values doubles what it needs.
-		for (_, entry, seq_num, _) in batch.entries_with_seq_nums()? {
-			let ikey = crate::InternalKey::new(entry.key.clone(), seq_num, entry.kind);
-			let value = entry.value.as_deref().unwrap_or(&[]);
-			if entry.kind == crate::InternalKeyKind::RangeDelete {
-				range_deletions.push((entry.key.clone(), value.to_vec(), seq_num));
-			}
-			// Range-delete entries are ALSO added as a point entry (start_key ->
-			// end_key), matching `MemTable::flush`'s behavior. Without this, the
-			// table's `smallest_point`/`largest_point` bounds (which range-scan
-			// pruning consults) would never cover the tombstone's start key, so a
-			// scan could skip this table entirely and resurrect data the tombstone
-			// was meant to hide.
-			point_entries.push((ikey, value));
-		}
-
-		// Sort point entries by InternalKey comparator: user_key ASC, seq_num DESC
-		point_entries
-			.sort_by(|a, b| self.opts.internal_comparator.compare(&a.0.encode(), &b.0.encode()));
-
 		{
 			// The same order as the flush of a memtable (`MemTable::flush`): created empty, written
 			// through the handle that is dropped when the writer finishes, made durable by path,
@@ -1110,14 +1086,7 @@ impl CoreInner {
 				0,
 			);
 
-			for (key, val) in point_entries {
-				table_writer.add(key, val)?;
-			}
-
-			for (start, end, seq) in &range_deletions {
-				table_writer.add_range_deletion(start.clone(), end.clone(), *seq);
-			}
-
+			table_writer.add_batch(batch)?;
 			table_writer.finish()?;
 		}
 
@@ -1133,11 +1102,6 @@ impl CoreInner {
 
 		let created_table =
 			Arc::new(Table::new(table_id, Arc::clone(&self.opts), file, file_size)?);
-		if !range_deletions.is_empty() {
-			created_table.range_deletions.write().extend(range_deletions);
-			created_table.has_range_deletions.store(true, Ordering::Release);
-		}
-
 		#[cfg(test)]
 		{
 			let hook = self.direct_table_hook.lock().clone();
@@ -1203,6 +1167,26 @@ impl CoreInner {
 		);
 
 		Ok(created_table)
+	}
+
+	/// Keep a segment pinned until its last output, including a direct
+	/// batch between two in-memory runs, is safely in the manifest.
+	fn flush_replay(&self, table: ReplayTable, wal_number: u64, continues: bool) -> Result<()> {
+		let id = self.level_manifest.read()?.next_table_id();
+		let hold = if continues {
+			wal_number
+		} else {
+			u64::MAX
+		};
+		match table {
+			ReplayTable::Memory(table) => {
+				self.flush_immutable_to_sst_holding(table, id, wal_number, hold)?;
+			}
+			ReplayTable::Direct(batch) => {
+				self.write_batch_direct_to_l0_sst(&batch, id, wal_number, hold)?;
+			}
+		}
+		Ok(())
 	}
 
 	/// Rotates the active memtable to the immutable queue WITHOUT flushing to SST.
@@ -2200,10 +2184,10 @@ impl Core {
 		context: &str,
 		recovery_mode: WalRecoveryMode,
 		arena_size: usize,
-		flush_memtable: F,
+		flush_table: F,
 	) -> Result<(Option<u64>, Option<Arc<MemTable>>, WalRecoveryReport)>
 	where
-		F: FnMut(Arc<MemTable>, u64, bool) -> Result<()>,
+		F: FnMut(ReplayTable, u64, bool) -> Result<()>,
 	{
 		let (max_seq, memtable, report, _) = Self::replay_wal_in(
 			&wal::WalContext::plaintext(),
@@ -2213,15 +2197,15 @@ impl Core {
 			recovery_mode,
 			arena_size,
 			None,
-			flush_memtable,
+			flush_table,
 		)?;
 		Ok((max_seq, memtable, report))
 	}
 
 	/// Replays WAL with configurable corruption handling.
 	///
-	/// Creates one memtable per WAL segment. Flushes all but the last memtable
-	/// to SST via the provided callback. Returns the last memtable as active.
+	/// Flushes replay outputs in WAL order. Only a final in-memory output
+	/// may become the active table.
 	///
 	/// Every replay of a tree (open and restore) goes through here with the context of the tree.
 	///
@@ -2232,9 +2216,9 @@ impl Core {
 	/// * `context` - Context string for error messages
 	/// * `recovery_mode` - How to handle corruption
 	/// * `arena_size` - Size for memtable arenas
-	/// * `flush_memtable` - Callback to flush intermediate memtables to SST. Its last argument is
-	///   whether the next memtable holds more of the same WAL segment: the segment is then not
-	///   flushed yet, and must not be recorded as such.
+	/// * `flush_table` - Callback to flush replay outputs. Its last argument is whether the next
+	///   output holds more of the same WAL segment: the segment is then not flushed yet, and must
+	///   not be recorded as such.
 	///
 	/// # Returns
 	/// * `(Option<max_seq_num>, Option<active_memtable>, did_recovery)`
@@ -2247,10 +2231,10 @@ impl Core {
 		recovery_mode: WalRecoveryMode,
 		arena_size: usize,
 		mut tail: Option<&mut TailCheck<'_>>,
-		mut flush_memtable: F,
+		mut flush_table: F,
 	) -> Result<ReplayedLog>
 	where
-		F: FnMut(Arc<MemTable>, u64, bool) -> Result<()>,
+		F: FnMut(ReplayTable, u64, bool) -> Result<()>,
 	{
 		let mut report = WalRecoveryReport::default();
 		let mut repair_attempts = 0;
@@ -2474,86 +2458,29 @@ impl Core {
 		// records reaches the disk ahead of its value.
 		wal::recovery::sync_replayed_segments_in(&*wal_context.fs, wal_path, min_wal_number)?;
 
-		// If no memtables, nothing was recovered
-		if memtables.is_empty() {
-			return Ok((None, None, report, None));
-		}
-
-		// Flush all memtables except the last to SST
-		let memtable_count = memtables.len();
-		if memtable_count > 1 {
-			tracing::debug!(
-				"Recovery: flushing {} intermediate memtables to SST",
-				memtable_count - 1
-			);
-			for (at, (memtable, _, wal_number)) in
-				memtables.iter().enumerate().take(memtable_count - 1)
-			{
-				if !memtable.is_empty() {
-					// A segment that holds more than one memtable of records is replayed into
-					// several. Until the last of them is flushed, the segment is still needed.
-					let continues = memtables[at + 1].2 == *wal_number;
-					flush_memtable(Arc::clone(memtable), *wal_number, continues)?;
-				}
+		let mut outputs = memtables.into_iter().peekable();
+		let mut previous_segment = None;
+		while let Some((table, wal_number)) = outputs.next() {
+			if let Some((_, next)) = outputs.peek() {
+				flush_table(table, wal_number, *next == wal_number)?;
+				previous_segment = Some(wal_number);
+				continue;
 			}
+			let ReplayTable::Memory(last_memtable) = table else {
+				flush_table(table, wal_number, false)?;
+				return Ok((wal_seq_num_opt, None, report, None));
+			};
+
+			// Only rewrite a plaintext segment that is wholly in the active table.
+			let rewrite = newest_end.filter(|(newest, _)| {
+				*newest == wal_number
+					&& previous_segment != Some(wal_number)
+					&& !wal_context.is_sealed()
+			});
+			last_memtable.set_wal_number(wal_number);
+			return Ok((wal_seq_num_opt, Some(last_memtable), report, rewrite));
 		}
-
-		// Return the last memtable as the active one — unless it's an oversized
-		// memtable that `replay_wal` allocated specifically to absorb a single batch
-		// that exceeded `arena_size` on its own (see the `ArenaFull` handling there).
-		// Such a memtable must never become the live active memtable: its capacity has
-		// nothing to do with `opts.max_memtable_size`, so it would silently blow
-		// through the configured memory bound for however long it stays active. Flush
-		// it immediately like the other recovered memtables instead.
-		// The records of the newest segment are moved at the open into the segment after it, when
-		// they are one memtable that is kept active: the segment is then all of its records. The
-		// result names the segment and where its records end, see `Wal::rewrite_active_with`. Never
-		// for a sealed log, which is not rewritten.
-		let rewrite = memtables
-			.last()
-			.filter(|(_, oversized, wal_number)| {
-				!*oversized && memtables.iter().filter(|(_, _, w)| w == wal_number).count() == 1
-			})
-			.and(newest_end)
-			.filter(|_| !wal_context.is_sealed());
-		let (last_memtable, oversized, last_wal_number) = memtables.into_iter().last().unwrap();
-		if oversized {
-			tracing::debug!(
-				"Recovery: last memtable (wal={}) is oversized (arena_capacity={} != {}), \
-				flushing instead of activating",
-				last_wal_number,
-				last_memtable.arena_capacity(),
-				arena_size
-			);
-			if !last_memtable.is_empty() {
-				flush_memtable(last_memtable, last_wal_number, false)?;
-			}
-			return Ok((wal_seq_num_opt, None, report, None));
-		}
-		let entry_count = {
-			let mut iter = last_memtable.iter();
-			let mut count = 0;
-			if iter.seek_first().unwrap_or(false) {
-				count += 1;
-				while iter.next().unwrap_or(false) {
-					count += 1;
-				}
-			}
-			count
-		};
-		tracing::debug!(
-			"Recovery: setting last memtable (wal={}) as active with {} entries",
-			last_wal_number,
-			entry_count
-		);
-
-		// Tagged with the segment that its records are in, until the caller gives it the segment
-		// that it will be written to: the open reads the tag to know which segments hold
-		// nothing that is not in a table.
-		last_memtable.set_wal_number(last_wal_number);
-
-		let rewrite = rewrite.filter(|(newest, _)| *newest == last_wal_number);
-		Ok((wal_seq_num_opt, Some(last_memtable), report, rewrite))
+		Ok((None, None, report, None))
 	}
 
 	/// Holds the records of the last segment of the log to the value log, and cuts the segment
@@ -2633,27 +2560,7 @@ impl Core {
 			opts.wal_recovery_mode,
 			opts.max_memtable_size,
 			tail.as_mut(),
-			|memtable, wal_number, continues| {
-				// Flush intermediate memtable to SST during recovery
-				let table_id = inner.level_manifest.read()?.next_table_id();
-				let hold = if continues {
-					wal_number
-				} else {
-					u64::MAX
-				};
-				inner.flush_immutable_to_sst_holding(
-					Arc::clone(&memtable),
-					table_id,
-					wal_number,
-					hold,
-				)?;
-				tracing::debug!(
-					"Recovery: flushed memtable to SST table_id={}, wal_number={}",
-					table_id,
-					wal_number
-				);
-				Ok(())
-			},
+			|table, wal_number, continues| inner.flush_replay(table, wal_number, continues),
 		)?;
 
 		if startup_report.bytes_trimmed > 0 || startup_report.records_dropped > 0 {
@@ -3836,26 +3743,8 @@ impl Tree {
 			self.core.inner.opts.wal_recovery_mode,
 			self.core.inner.opts.max_memtable_size,
 			tail.as_mut(),
-			|memtable, wal_number, continues| {
-				// Flush intermediate memtable to SST during recovery
-				let table_id = self.core.inner.level_manifest.read()?.next_table_id();
-				let hold = if continues {
-					wal_number
-				} else {
-					u64::MAX
-				};
-				self.core.inner.flush_immutable_to_sst_holding(
-					Arc::clone(&memtable),
-					table_id,
-					wal_number,
-					hold,
-				)?;
-				tracing::debug!(
-					"Restore: flushed memtable to SST table_id={}, wal_number={}",
-					table_id,
-					wal_number
-				);
-				Ok(())
+			|table, wal_number, continues| {
+				self.core.inner.flush_replay(table, wal_number, continues)
 			},
 		)?;
 
@@ -4450,18 +4339,20 @@ pub(crate) static SYNCED_DIRECTORIES: parking_lot::Mutex<Vec<std::path::PathBuf>
 pub(crate) fn fsync_directory<P: AsRef<Path>>(path: P) -> std::io::Result<()> {
 	let path = path.as_ref();
 
-	// Check if the directory still exists before trying to sync it
-	if !path.exists() {
-		return Ok(());
-	}
-
 	// On Windows and WASM/WASI, calling sync_all() on a directory handle is
 	// not supported by the underlying host/runtime.
 	#[cfg(not(any(target_os = "windows", target_family = "wasm")))]
 	{
 		let file = File::open(path)?;
-		debug_assert!(file.metadata()?.is_dir());
+		if !file.metadata()?.is_dir() {
+			return Err(std::io::ErrorKind::NotADirectory.into());
+		}
 		file.sync_all()?;
+	}
+
+	#[cfg(any(target_os = "windows", target_family = "wasm"))]
+	if !path.metadata()?.is_dir() {
+		return Err(std::io::ErrorKind::NotADirectory.into());
 	}
 
 	#[cfg(test)]

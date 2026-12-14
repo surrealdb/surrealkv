@@ -18,6 +18,7 @@ pub mod manager;
 pub(crate) mod parallel_recovery;
 pub mod reader;
 pub mod recovery;
+pub(crate) mod replay;
 pub(crate) mod sealed;
 pub(crate) mod sealed_recovery;
 pub(crate) mod tail;

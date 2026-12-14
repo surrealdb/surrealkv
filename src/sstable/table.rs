@@ -524,6 +524,26 @@ impl<W: Write> TableWriter<W> {
 		(self.sink.offset() + pending) as u64
 	}
 
+	/// Write one batch directly to a fresh table. Values stay borrowed even
+	/// when the batch exceeds artmap's maximum arena. As for a memtable flush,
+	/// range tombstones have both a raw entry and metadata, recorded by add.
+	pub(crate) fn add_batch(&mut self, batch: &crate::batch::Batch) -> Result<()> {
+		let mut entries = batch
+			.entries_with_seq_nums()?
+			.map(|(_, entry, seq, _)| {
+				(
+					InternalKey::new(entry.key.clone(), seq, entry.kind),
+					entry.value.as_deref().unwrap_or_default(),
+				)
+			})
+			.collect::<Vec<_>>();
+		entries.sort_unstable_by(|a, b| self.internal_cmp.compare(&a.0.encode(), &b.0.encode()));
+		for (key, value) in entries {
+			self.add(key, value)?;
+		}
+		Ok(())
+	}
+
 	/// Adds a key-value pair to the table.
 	///
 	/// ## Requirements

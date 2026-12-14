@@ -12,11 +12,7 @@ use crate::error::Error;
 use crate::test::recovery_test_helpers::{CorruptionType, WalTestHelper};
 use crate::wal::manager::Wal;
 
-// Tests use single-batch segments up to 10,000 entries. With `MemTable::add` now
-// performing an atomic worst-case preflight reservation (199 bytes per entry +
-// key + value), a single batch must fit inside the arena. 4 MiB accommodates the
-// worst-case estimate for the largest batches in this file (10k entries × ~225B
-// ≈ 2.25 MiB) with comfortable headroom.
+// Exercise both in-memory replay and batches that must bypass this arena.
 const ARENA_SIZE: usize = 4 * 1024 * 1024;
 // ============================================================================
 // Category 1: Basic Multi-Segment Recovery (6 tests)
@@ -85,6 +81,12 @@ fn test_large_batches_multiple_segments() {
 	// Verify all 5000 entries recovered
 	assert_eq!(max_seq_opt, Some(14999), "Max sequence should be 14999");
 	WalTestHelper::verify_total_entry_count(&memtables, 5000);
+	let expected = WalTestHelper::generate_expected_keys(
+		0,
+		entries_per_segment.len() - 1,
+		&entries_per_segment,
+	);
+	WalTestHelper::verify_entries_across_memtables(&memtables, &expected);
 }
 
 #[test]
@@ -1370,6 +1372,12 @@ fn test_segment_larger_than_expected() {
 
 	assert!(max_seq_opt.is_some());
 	WalTestHelper::verify_total_entry_count(&memtables, 5000);
+	let expected = WalTestHelper::generate_expected_keys(
+		0,
+		entries_per_segment.len() - 1,
+		&entries_per_segment,
+	);
+	WalTestHelper::verify_entries_across_memtables(&memtables, &expected);
 }
 
 #[test]

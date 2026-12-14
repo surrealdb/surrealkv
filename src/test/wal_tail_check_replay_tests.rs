@@ -96,7 +96,7 @@ fn replay(dir: &Path, vlog: Option<&VLog>, mode: WalRecoveryMode) -> crate::Resu
 		ARENA,
 		tail.as_mut(),
 		|memtable, _, _| {
-			memtables.push(memtable);
+			memtables.push(std::sync::Arc::clone(memtable.expect_memory()));
 			Ok(())
 		},
 	)?;

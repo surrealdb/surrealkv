@@ -232,7 +232,7 @@ fn replay(
 		ARENA,
 		None,
 		|memtable, _, _| {
-			memtables.push(memtable);
+			memtables.push(std::sync::Arc::clone(memtable.expect_memory()));
 			Ok(())
 		},
 	)?;
