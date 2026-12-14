@@ -377,6 +377,35 @@ fn compaction_keeps_every_version_a_reader_can_still_see_over_random_inputs() {
 /// time a reader that began in between holds its snapshot.
 #[test(tokio::test)]
 async fn the_horizon_is_read_before_the_snapshot_list() {
+	let (_dir, tree, options, visible) = two_versions().await;
+	let inner = Arc::clone(&tree.core.inner);
+	let reader = Arc::new(Mutex::new(None));
+	let mut compaction = CompactionOptions::from(&inner);
+	{
+		let (tree, reader, published) =
+			(Arc::clone(&tree), Arc::clone(&reader), Arc::clone(&inner.visible_seq_num));
+		let b = visible[1];
+		compaction.after_horizon_hook = Some(Arc::new(move || {
+			*reader.lock().unwrap() = Some(tree.begin_with_mode(Mode::ReadOnly).unwrap());
+			published.store(b, AtomicOrdering::Release);
+		}));
+	}
+	let strategy = Arc::new(Strategy::from_options(Arc::clone(&options)));
+	Compactor::new(compaction, strategy).compact().unwrap();
+	assert_eq!(inner.l0_file_count(), 0, "the compaction merged both tables");
+
+	let reader = reader.lock().unwrap().take().expect("the reader began between the two reads");
+	assert_eq!(reader.get(&b"k"[..]).unwrap(), Some(b"A".to_vec()));
+	drop(reader);
+	assert_eq!(
+		tree.begin_with_mode(Mode::ReadOnly).unwrap().get(&b"k"[..]).unwrap(),
+		Some(b"B".to_vec())
+	);
+	tree.core.inner.lockfile.lock().unwrap().release().unwrap();
+	tree.core.abort_background_tasks();
+}
+
+async fn two_versions() -> (TempDir, Arc<Tree>, Arc<Options>, Vec<u64>) {
 	let dir = TempDir::new().unwrap();
 	let options = Arc::new(Options {
 		path: dir.path().to_path_buf(),
@@ -402,28 +431,40 @@ async fn the_horizon_is_read_before_the_snapshot_list() {
 	// B is not published.
 	inner.visible_seq_num.store(visible[0], AtomicOrdering::Release);
 
-	let reader = Arc::new(Mutex::new(None));
-	let mut compaction = CompactionOptions::from(&inner);
-	{
-		let (tree, reader, published) =
-			(Arc::clone(&tree), Arc::clone(&reader), Arc::clone(&inner.visible_seq_num));
-		let b = visible[1];
-		compaction.after_horizon_hook = Some(Arc::new(move || {
-			*reader.lock().unwrap() = Some(tree.begin_with_mode(Mode::ReadOnly).unwrap());
-			published.store(b, AtomicOrdering::Release);
-		}));
-	}
-	let strategy = Arc::new(Strategy::from_options(Arc::clone(&options)));
-	Compactor::new(compaction, strategy).compact().unwrap();
-	assert_eq!(inner.l0_file_count(), 0, "the compaction merged both tables");
+	(dir, tree, options, visible)
+}
 
-	let reader = reader.lock().unwrap().take().expect("the reader began between the two reads");
-	assert_eq!(reader.get(&b"k"[..]).unwrap(), Some(b"A".to_vec()));
+#[test(tokio::test)]
+async fn registration_protects_a_reader_before_compaction_samples_a_newer_horizon() {
+	let (_dir, tree, options, visible) = two_versions().await;
+	let inner = &tree.core.inner;
+	let mut compaction = CompactionOptions::from(inner);
+	let (sampled, horizon) = std::sync::mpsc::channel();
+	compaction.after_horizon_hook = Some(Arc::new(move || sampled.send(()).unwrap()));
+	let strategy = Arc::new(Strategy::from_options(options));
+	let (start, ready) = std::sync::mpsc::channel();
+	let worker = std::thread::spawn(move || {
+		ready.recv().unwrap();
+		Compactor::new(compaction, strategy).compact().unwrap();
+	});
+	let mut worker = Some(worker);
+	let reader = crate::snapshot::Snapshot::new_with(Arc::clone(&tree.core), || {
+		inner.visible_seq_num.store(visible[1], AtomicOrdering::Release);
+		start.send(()).unwrap();
+		horizon.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+		// If registration left the shard open, force the losing interleaving.
+		if !inner.snapshot_tracker.registration_locked() {
+			worker.take().unwrap().join().unwrap();
+		}
+	});
+	if let Some(worker) = worker {
+		worker.join().unwrap();
+	}
+	assert_eq!(inner.l0_file_count(), 0);
+	let (raw, seq) = reader.get(b"k").unwrap().expect("the pinned version survived");
+	assert_eq!(seq, visible[0]);
+	assert_eq!(crate::vlog::ValueLocation::resolve_owned_value(raw, None).unwrap(), b"A");
 	drop(reader);
-	assert_eq!(
-		tree.begin_with_mode(Mode::ReadOnly).unwrap().get(&b"k"[..]).unwrap(),
-		Some(b"B".to_vec())
-	);
 	tree.core.inner.lockfile.lock().unwrap().release().unwrap();
 	tree.core.abort_background_tasks();
 }

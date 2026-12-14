@@ -79,13 +79,21 @@ impl SnapshotTracker {
 		}
 	}
 
-	/// Registers a new snapshot with the given sequence number.
-	/// Returns the shard index assigned to this registration.
-	pub(crate) fn register(&self, seq_num: u64) -> usize {
+	#[cfg(test)]
+	pub(crate) fn registration_locked(&self) -> bool {
+		self.shards[get_thread_shard_index()].is_locked_exclusive()
+	}
+
+	/// Samples visibility and registers the snapshot under the shard's write lock.
+	///
+	/// A compactor that already scanned this shard sampled its horizon before
+	/// this closure ran; one that scans this shard next sees the registered sequence.
+	fn register(&self, visible: impl FnOnce() -> u64) -> (u64, usize) {
 		let shard_idx = get_thread_shard_index();
 		let mut lock = self.shards[shard_idx].write();
+		let seq_num = visible();
 		*lock.entry(seq_num).or_insert(0) += 1;
-		shard_idx
+		(seq_num, shard_idx)
 	}
 
 	/// Unregisters a snapshot with the given sequence number and optional shard index.
@@ -248,9 +256,24 @@ pub(crate) struct Snapshot {
 }
 
 impl Snapshot {
-	/// Creates a new snapshot at the current sequence number
-	pub(crate) fn new(core: Arc<Core>, seq_num: u64) -> Self {
-		let shard_idx = core.snapshot_tracker.register(seq_num);
+	/// Creates a new snapshot at the current visible sequence number.
+	pub(crate) fn new(core: Arc<Core>) -> Self {
+		let (seq_num, shard_idx) = core.snapshot_tracker.register(|| core.seq_num());
+
+		Self {
+			core,
+			seq_num,
+			shard_idx,
+		}
+	}
+
+	#[cfg(test)]
+	pub(crate) fn new_with(core: Arc<Core>, after_sample: impl FnOnce()) -> Self {
+		let (seq_num, shard_idx) = core.snapshot_tracker.register(|| {
+			let seq = core.seq_num();
+			after_sample();
+			seq
+		});
 
 		Self {
 			core,
@@ -2277,11 +2300,11 @@ mod tests {
 		let tracker = SnapshotTracker::new();
 
 		// Insert snapshots in non-sorted order
-		tracker.register(100);
-		tracker.register(50);
-		tracker.register(200);
-		tracker.register(75);
-		tracker.register(150);
+		tracker.register(|| 100);
+		tracker.register(|| 50);
+		tracker.register(|| 200);
+		tracker.register(|| 75);
+		tracker.register(|| 150);
 
 		// Verify get_all_snapshots returns sorted order
 		let snapshots = tracker.get_all_snapshots();
@@ -2295,8 +2318,8 @@ mod tests {
 		assert_eq!(snapshots, vec![75, 150, 200]);
 
 		// Add more and verify
-		tracker.register(25);
-		tracker.register(300);
+		tracker.register(|| 25);
+		tracker.register(|| 300);
 
 		let snapshots = tracker.get_all_snapshots();
 		assert_eq!(snapshots, vec![25, 75, 150, 200, 300]);
@@ -2311,10 +2334,10 @@ mod tests {
 	#[test]
 	fn test_snapshot_tracker_clone_shares_state() {
 		let tracker1 = SnapshotTracker::new();
-		tracker1.register(100);
+		tracker1.register(|| 100);
 
 		let tracker2 = tracker1.clone();
-		tracker2.register(50);
+		tracker2.register(|| 50);
 
 		// Both should see the same snapshots
 		assert_eq!(tracker1.get_all_snapshots(), vec![50, 100]);
