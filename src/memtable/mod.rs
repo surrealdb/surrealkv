@@ -589,12 +589,6 @@ impl MemTable {
 				iter.next()?;
 			}
 
-			// Flush range deletions into the SSTable metadata so they persist across restarts
-			let rd = self.range_deletions.read();
-			for (start, end, seq) in rd.iter() {
-				table_writer.add_range_deletion(start.clone(), end.clone(), *seq);
-			}
-
 			table_writer.finish()?;
 		}
 
@@ -611,11 +605,6 @@ impl MemTable {
 		let file_size = file.size()?;
 
 		let created_table = Arc::new(Table::new(table_id, lsm_opts, file, file_size)?);
-		let rd = self.range_deletions.read();
-		if !rd.is_empty() {
-			created_table.range_deletions.write().extend(rd.clone());
-			created_table.has_range_deletions.store(true, Ordering::Release);
-		}
 		Ok((created_table, bptree_entries))
 	}
 
