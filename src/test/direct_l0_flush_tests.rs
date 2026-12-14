@@ -446,3 +446,41 @@ async fn test_oversized_recovery_memtable_does_not_become_active() {
 	let val = txn.get(b"oversized_key").unwrap().expect("recovered data must still be readable");
 	assert_eq!(val, big_value);
 }
+
+#[test(tokio::test)]
+async fn flush_and_direct_l0_flush_do_not_duplicate_range_deletions() {
+	let temp_dir = create_temp_directory();
+	let opts = Options::default()
+		.with_path(temp_dir.path().to_path_buf())
+		.with_max_memtable_size(64 * 1024)
+		.with_enable_vlog(false);
+	let tree = TreeBuilder::with_options(opts).build().unwrap();
+
+	// 1. Normal memtable flush path
+	let mut txn = tree.begin().unwrap();
+	txn.set(b"a", b"1").unwrap();
+	txn.delete_range(b"a", b"m").unwrap();
+	txn.commit().await.unwrap();
+	tree.flush().unwrap();
+
+	// 2. Direct-to-L0 flush path (batch larger than max_memtable_size)
+	let mut txn = tree.begin().unwrap();
+	txn.set(b"big", vec![0xAAu8; 96 * 1024]).unwrap();
+	txn.delete_range(b"n", b"z").unwrap();
+	txn.commit().await.unwrap();
+
+	let manifest = tree.core.inner.level_manifest.read().unwrap();
+	let l0_tables: Vec<_> = manifest.iter().collect();
+	assert_eq!(l0_tables.len(), 2);
+	for table in l0_tables {
+		assert_eq!(table.meta.range_deletions.len(), 1);
+		assert_eq!(table.range_deletions.read().len(), 1);
+		assert!(table.has_range_deletions());
+	}
+	drop(manifest);
+
+	let txn = tree.begin().unwrap();
+	assert_eq!(txn.get(b"a").unwrap(), None);
+	assert_eq!(txn.get(b"big").unwrap(), Some(vec![0xAAu8; 96 * 1024]));
+	tree.close().await.unwrap();
+}

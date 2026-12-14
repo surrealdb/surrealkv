@@ -1073,7 +1073,6 @@ impl CoreInner {
 		progress: &mut DirectL0Progress,
 	) -> Result<Arc<Table>> {
 		let table_file_path = self.opts.sstable_file_path(table_id);
-		let mut range_deletions = Vec::new();
 		let mut point_entries = Vec::new();
 
 		// The values are borrowed from the batch, not copied: a batch that takes this path is
@@ -1081,9 +1080,6 @@ impl CoreInner {
 		for (_, entry, seq_num, _) in batch.entries_with_seq_nums()? {
 			let ikey = crate::InternalKey::new(entry.key.clone(), seq_num, entry.kind);
 			let value = entry.value.as_deref().unwrap_or(&[]);
-			if entry.kind == crate::InternalKeyKind::RangeDelete {
-				range_deletions.push((entry.key.clone(), value.to_vec(), seq_num));
-			}
 			// Range-delete entries are ALSO added as a point entry (start_key ->
 			// end_key), matching `MemTable::flush`'s behavior. Without this, the
 			// table's `smallest_point`/`largest_point` bounds (which range-scan
@@ -1114,10 +1110,6 @@ impl CoreInner {
 				table_writer.add(key, val)?;
 			}
 
-			for (start, end, seq) in &range_deletions {
-				table_writer.add_range_deletion(start.clone(), end.clone(), *seq);
-			}
-
 			table_writer.finish()?;
 		}
 
@@ -1133,10 +1125,6 @@ impl CoreInner {
 
 		let created_table =
 			Arc::new(Table::new(table_id, Arc::clone(&self.opts), file, file_size)?);
-		if !range_deletions.is_empty() {
-			created_table.range_deletions.write().extend(range_deletions);
-			created_table.has_range_deletions.store(true, Ordering::Release);
-		}
 
 		#[cfg(test)]
 		{
