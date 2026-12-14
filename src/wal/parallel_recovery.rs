@@ -1,19 +1,14 @@
-//! Parallel WAL Replay for sub-millisecond crash recovery.
-//!
-//! Because SurrealKV V2 is a single-version KV store without in-tree timestamps,
-//! WAL segments and record batches across disjoint sequence numbers can be decoded
-//! and prepared concurrently across available CPU cores via thread pools.
+//! Decode WAL segments concurrently, then replay their batches in log order.
 
 use std::path::Path;
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
 
 use crate::batch::Batch;
 use crate::error::{Error, Result};
-use crate::memtable::MemTable;
 use crate::wal::reader::Reader;
-use crate::wal::recovery::{apply_batch_with_oversized_fallback, DefaultReporter};
+use crate::wal::recovery::{DefaultReporter, ReplayInnerResult};
+use crate::wal::replay::segment as replay_segment;
 use crate::wal::sealed_recovery::{self, DecodedSegment};
 use crate::wal::{Error as WalError, SegmentRef, WalContext};
 
@@ -146,17 +141,12 @@ async fn decode_sealed_segments_parallel(
 	Ok(decoded)
 }
 
-/// The newest segment of the log, as the replay read it: its number, and the offset where its
-/// last complete record ends. See `ReplayInnerResult`.
-pub(crate) type ParallelReplayResult =
-	(Option<u64>, Vec<(Arc<MemTable>, bool, u64)>, usize, usize, Option<(u64, u64)>);
-
 /// Synchronous entry point for parallel segment replay.
 pub(crate) fn replay_segments_sync(
 	context: &WalContext,
 	segments: &[SegmentRef],
 	arena_size: usize,
-) -> Result<ParallelReplayResult> {
+) -> Result<ReplayInnerResult> {
 	#[cfg(target_arch = "wasm32")]
 	{
 		replay_segments_serial(context, segments, arena_size)
@@ -188,15 +178,14 @@ pub(crate) fn replay_segments_sync(
 
 /// Replays `segments` one after the other on the calling thread: the replay of a target that has
 /// no threads to decode on. It is the same replay as `replay_segments_parallel`, a memtable for
-/// each segment that has batches and none for a segment whose last batch was an oversized one
-/// that took a memtable of its own. Kept apart from the cfg of the target so that the native
-/// tests can hold it to the parallel replay.
+/// each in-memory run and a direct table for each oversized batch. Kept apart from the cfg of the
+/// target so that the native tests can hold it to the parallel replay.
 #[cfg(any(test, target_arch = "wasm32"))]
 fn replay_segments_serial(
 	context: &WalContext,
 	segments: &[SegmentRef],
 	arena_size: usize,
-) -> Result<ParallelReplayResult> {
+) -> Result<ReplayInnerResult> {
 	let mut memtables = Vec::new();
 	let mut max_seq: Option<u64> = None;
 	let mut total_batches = 0;
@@ -214,21 +203,11 @@ fn replay_segments_serial(
 		}
 		segments_processed += 1;
 		total_batches += batches.len();
-		let mut current_memtable = Arc::new(MemTable::new(arena_size));
+		let mut replay = replay_segment(&mut memtables, seg.id, arena_size);
 		for batch in batches {
-			current_memtable = apply_batch_with_oversized_fallback(
-				current_memtable,
-				&batch,
-				arena_size,
-				seg.id,
-				&mut memtables,
-			)?;
+			replay.push(batch)?;
 		}
-		// A memtable that an oversized batch left empty is not replayed: a flush of it would
-		// write a table with no entries.
-		if !current_memtable.is_empty() {
-			memtables.push((current_memtable, false, seg.id));
-		}
+		replay.finish()?;
 	}
 	Ok((max_seq, memtables, total_batches, segments_processed, newest_end))
 }
@@ -240,7 +219,7 @@ pub(crate) async fn replay_segments_parallel(
 	context: &WalContext,
 	segments: &[SegmentRef],
 	arena_size: usize,
-) -> Result<ParallelReplayResult> {
+) -> Result<ReplayInnerResult> {
 	if segments.is_empty() {
 		return Ok((None, Vec::new(), 0, 0, None));
 	}
@@ -280,20 +259,11 @@ pub(crate) async fn replay_segments_parallel(
 		segments_processed += 1;
 		total_batches += batches.len();
 
-		let mut current_memtable = Arc::new(MemTable::new(arena_size));
+		let mut replay = replay_segment(&mut memtables, segment_id, arena_size);
 		for batch in batches {
-			current_memtable = apply_batch_with_oversized_fallback(
-				current_memtable,
-				&batch,
-				arena_size,
-				segment_id,
-				&mut memtables,
-			)?;
+			replay.push(batch)?;
 		}
-
-		if !current_memtable.is_empty() {
-			memtables.push((current_memtable, false, segment_id));
-		}
+		replay.finish()?;
 	}
 
 	let max_seq = global_max_seq.load(Ordering::SeqCst);
@@ -351,13 +321,12 @@ mod tests {
 		assert_eq!(total_batches, 1);
 		assert_eq!(segments_processed, 1);
 
-		let val = memtables[0].0.get(b"k1", None).unwrap();
+		let val = memtables[0].0.expect_memory().get(b"k1", None).unwrap();
 		assert_eq!(val.1, b"v1");
 	}
 
 	/// Writes a segment with a normal batch, rotates, writes one that is larger than `arena_size`
-	/// and so takes a memtable of its own, rotates, and writes another normal batch. The segment
-	/// of the oversized batch ends on a fresh, empty memtable.
+	/// and so bypasses the arena, rotates, and writes another normal batch.
 	fn write_segments_with_an_oversized_batch(dir: &Path, arena_size: usize) -> Vec<SegmentRef> {
 		let mut wal = crate::wal::manager::Wal::open(dir, crate::wal::Options::default()).unwrap();
 		let mut small = Batch::new(100);
@@ -402,24 +371,15 @@ mod tests {
 
 		assert_eq!((parallel.0, parallel.2, parallel.3), (Some(300), 3, 3));
 		assert_eq!((serial.0, serial.2, serial.3), (parallel.0, parallel.2, parallel.3));
-		assert_eq!(
-			serial.1.len(),
-			parallel.1.len(),
-			"one memtable per segment, and the oversized one is not followed by an empty one"
-		);
-		assert_eq!(serial.1.len(), 3);
-		for ((serial_table, serial_oversized, serial_segment), (table, oversized, segment)) in
-			serial.1.iter().zip(parallel.1.iter())
-		{
-			assert_eq!((serial_oversized, serial_segment), (oversized, segment));
-			assert!(!serial_table.is_empty());
-			assert_eq!(serial_table.is_empty(), table.is_empty());
-		}
-		for key in [&b"key0"[..], b"key1", b"key2"] {
-			assert!(
-				serial.1.iter().any(|(table, _, _)| table.get(key, None).is_some()),
-				"{key:?} is replayed"
-			);
+		for tables in [serial.1, parallel.1] {
+			let [(a, 0), (crate::wal::replay::ReplayTable::Direct(b), 1), (c, 2)] = &tables[..]
+			else {
+				panic!("expected three outputs in WAL order");
+			};
+			assert_eq!(a.expect_memory().get(b"key0", None).unwrap().1, b"value0");
+			assert_eq!(b.entries[0].key, b"key1");
+			assert_eq!(b.entries[0].value.as_ref().unwrap(), &vec![0xef; arena_size * 2]);
+			assert_eq!(c.expect_memory().get(b"key2", None).unwrap().1, b"value2");
 		}
 	}
 }

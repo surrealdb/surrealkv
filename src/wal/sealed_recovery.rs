@@ -27,9 +27,8 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 
-use super::recovery::{apply_batch_with_oversized_fallback, DefaultReporter, ReplayResult};
+use super::recovery::{DefaultReporter, ReplayResult};
 use super::{
 	list_segment_ids,
 	segment_name,
@@ -42,9 +41,9 @@ use super::{
 use crate::batch::Batch;
 use crate::error::{Error, Result};
 use crate::lsm::fsync_directory;
-use crate::memtable::MemTable;
 use crate::wal::manager::Wal;
 use crate::wal::reader::Reader;
+use crate::wal::replay::segment as replay_segment;
 
 /// Refuses a file system that is not `std`: the replay and the repair of a sealed log use `std::fs`
 /// (a hard link and a rename that replaces, which the seam does not have), and so does the check of
@@ -201,25 +200,17 @@ pub(crate) fn replay(
 	}
 
 	let mut max_seq = 0u64;
-	let mut memtables: Vec<(Arc<MemTable>, bool, u64)> = Vec::new();
+	let mut memtables = Vec::new();
 	for segment in decoded {
 		if segment.batches.is_empty() {
 			continue;
 		}
 		max_seq = max_seq.max(segment.max_seq);
-		let mut current = Arc::new(MemTable::new(arena_size));
-		for batch in &segment.batches {
-			current = apply_batch_with_oversized_fallback(
-				current,
-				batch,
-				arena_size,
-				segment.id,
-				&mut memtables,
-			)?;
+		let mut replay = replay_segment(&mut memtables, segment.id, arena_size);
+		for batch in segment.batches {
+			replay.push(batch)?;
 		}
-		if !current.is_empty() {
-			memtables.push((current, false, segment.id));
-		}
+		replay.finish()?;
 	}
 	Ok((Some(max_seq).filter(|&seq| seq > 0), memtables))
 }

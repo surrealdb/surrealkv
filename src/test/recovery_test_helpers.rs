@@ -2,14 +2,13 @@
 
 use std::io::{Seek, SeekFrom, Write};
 use std::path::Path;
-use std::sync::Arc;
 
 use sfs::{self as fs, OpenOptions};
 
 use super::sfs;
 use crate::batch::Batch;
-use crate::memtable::MemTable;
 use crate::wal::manager::Wal;
+use crate::wal::replay::ReplayTable;
 use crate::{LSMIterator, Tree};
 
 pub struct RecoveryTestHelper;
@@ -181,22 +180,34 @@ impl WalTestHelper {
 		}
 	}
 
-	/// Count total entries across all memtables
-	pub fn count_total_entries(memtables: &[(Arc<MemTable>, bool, u64)]) -> usize {
-		let mut total_entries = 0;
-		for (memtable, _, _) in memtables {
-			let mut iter = memtable.iter();
-			iter.seek_first().unwrap();
-			while iter.valid() {
-				total_entries += 1;
-				iter.next().unwrap();
+	fn visit_keys(tables: &[(ReplayTable, u64)], mut visit: impl FnMut(&[u8])) {
+		for (table, _) in tables {
+			match table {
+				ReplayTable::Direct(batch) => {
+					for entry in &batch.entries {
+						visit(&entry.key);
+					}
+				}
+				ReplayTable::Memory(memtable) => {
+					let mut iter = memtable.iter();
+					let mut valid = iter.seek_first().unwrap();
+					while valid {
+						visit(iter.key().user_key());
+						valid = iter.next().unwrap();
+					}
+				}
 			}
 		}
-		total_entries
 	}
 
-	/// Verify total entry count across all memtables
-	pub fn verify_total_entry_count(memtables: &[(Arc<MemTable>, bool, u64)], expected: usize) {
+	pub fn count_total_entries(tables: &[(ReplayTable, u64)]) -> usize {
+		let mut count = 0;
+		Self::visit_keys(tables, |_| count += 1);
+		count
+	}
+
+	/// Verify total entry count across all replay outputs
+	pub fn verify_total_entry_count(memtables: &[(ReplayTable, u64)], expected: usize) {
 		let actual = Self::count_total_entries(memtables);
 		assert_eq!(
 			actual, expected,
@@ -205,21 +216,15 @@ impl WalTestHelper {
 		);
 	}
 
-	/// Verify that all memtables together contain expected keys
+	/// Verify that all replay outputs together contain expected keys
 	pub fn verify_entries_across_memtables(
-		memtables: &[(Arc<MemTable>, bool, u64)],
+		memtables: &[(ReplayTable, u64)],
 		expected_keys: &[String],
 	) {
 		let mut found_keys = Vec::new();
-		for (memtable, _, _) in memtables {
-			let mut iter = memtable.iter();
-			iter.seek_first().unwrap();
-			while iter.valid() {
-				let key = iter.key().to_owned().user_key.clone();
-				found_keys.push(String::from_utf8(key.clone()).unwrap());
-				iter.next().unwrap();
-			}
-		}
+		Self::visit_keys(memtables, |key| {
+			found_keys.push(String::from_utf8(key.to_vec()).unwrap())
+		});
 		found_keys.sort();
 
 		let mut expected_sorted = expected_keys.to_vec();

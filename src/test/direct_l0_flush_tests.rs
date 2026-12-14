@@ -388,13 +388,9 @@ async fn test_direct_l0_flush_does_not_let_older_memtable_shadow_it() {
 	assert_eq!(txn.get(b"key").unwrap(), Some(new_value));
 }
 
-/// Regression test: an oversized memtable that `replay_wal` allocates specifically to
-/// absorb a single over-limit batch (see its `ArenaFull` handling) must never become
-/// the live active memtable -- its capacity has nothing to do with `max_memtable_size`,
-/// so it would silently blow through the configured memory bound for however long it
-/// stays active.
+/// Recovery writes an oversized final batch to L0 before activation.
 #[test(tokio::test)]
-async fn test_oversized_recovery_memtable_does_not_become_active() {
+async fn oversized_wal_batch_bypasses_the_active_memtable() {
 	let temp_dir = create_temp_directory();
 	let path = temp_dir.path().to_path_buf();
 	const MAX_MEMTABLE: usize = 64 * 1024;
@@ -408,8 +404,7 @@ async fn test_oversized_recovery_memtable_does_not_become_active() {
 	// Write a WAL segment directly (bypassing the live commit path entirely) holding
 	// a single batch whose own size exceeds `max_memtable_size` -- as if a crash
 	// happened between the WAL write and the direct-to-L0 SST/manifest commit
-	// completing, so replay has to reconstruct the data itself via the
-	// oversized-memtable fallback.
+	// completing, so replay has to reconstruct the table from the WAL.
 	let wal_dir = opts.wal_dir();
 	super::sfs::create_dir_all(&wal_dir).unwrap();
 	// The engine writes the manifest before it creates any WAL segment, so a crash can
@@ -438,11 +433,61 @@ async fn test_oversized_recovery_memtable_does_not_become_active() {
 		assert_eq!(
 			active.arena_capacity(),
 			MAX_MEMTABLE,
-			"the oversized recovery memtable must never become the live active memtable"
+			"the active arena must keep its configured capacity"
 		);
 	}
 
 	let txn = tree.begin().unwrap();
+	assert_eq!(tree.core.inner.l0_file_count(), 1);
 	let val = txn.get(b"oversized_key").unwrap().expect("recovered data must still be readable");
 	assert_eq!(val, big_value);
+}
+
+#[test(tokio::test)]
+async fn replay_across_an_oversized_batch_keeps_the_unflushed_suffix() {
+	let dir = create_temp_directory();
+	let opts = Options::default()
+		.with_path(dir.path().into())
+		.with_enable_vlog(false)
+		.with_versioning(true, 0)
+		.with_flush_on_close(false);
+	let tree = TreeBuilder::with_options(opts.clone()).build().unwrap();
+	let mut first = tree.begin().unwrap();
+	first.set_at(b"k", b"before", 10).unwrap();
+	first.set_at(b"row", b"hidden", 10).unwrap();
+	first.delete_range(b"x", b"z").unwrap();
+	first.commit().await.unwrap();
+	let mut large = tree.begin().unwrap();
+	large.set_at(b"k", vec![5; 8192], 20).unwrap();
+	large.delete_range(b"r", b"s").unwrap();
+	large.commit().await.unwrap();
+	let mut last = tree.begin().unwrap();
+	last.set_at(b"k", b"after", 30).unwrap();
+	last.commit().await.unwrap();
+	assert_eq!(tree.core.inner.l0_file_count(), 0);
+	tree.close().await.unwrap();
+	drop(tree);
+
+	// Replaying with a smaller arena splits this one segment into three
+	// outputs. The two published tables must not retire the last record.
+	let opts = opts.with_max_memtable_size(4096);
+	for pass in 0..2 {
+		let tree = TreeBuilder::with_options(opts.clone()).build().unwrap();
+		assert_eq!(tree.core.seq_num(), 6);
+		if pass == 0 {
+			let manifest = tree.core.inner.level_manifest.read().unwrap();
+			assert_eq!(manifest.iter().count(), 2);
+			for table in manifest.iter() {
+				assert_eq!(table.range_deletions.read().len(), 1);
+				assert_eq!(table.meta.range_deletions.len(), 1);
+			}
+		}
+		let txn = tree.begin().unwrap();
+		assert_eq!(txn.get(b"k").unwrap().unwrap(), b"after");
+		assert_eq!(txn.get_at(b"k", 20).unwrap(), Some(vec![5; 8192]));
+		assert_eq!(txn.get_at(b"k", 10).unwrap().unwrap(), b"before");
+		assert_eq!(txn.get(b"row").unwrap(), None);
+		drop(txn);
+		tree.close().await.unwrap();
+	}
 }

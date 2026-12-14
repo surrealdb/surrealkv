@@ -134,7 +134,7 @@ pub(crate) struct MemTable {
 	/// The smallest value log file id any value of this memtable points into, `u32::MAX` while
 	/// none does. Lowered before the values of a batch are inserted, never raised.
 	min_vlog_file_id: AtomicU32,
-	/// Bytes reserved by in-flight `add` calls but not yet allocated in the
+	/// Bytes reserved by in-flight `add_owned` calls but not yet allocated in the
 	/// arena. Atomically updated by `try_reserve` / `release_reservation`
 	/// to ensure batch-atomic insertion: a batch either fits entirely (reservation
 	/// succeeds) or the memtable is left unchanged (reservation fails with ArenaFull).
@@ -159,8 +159,8 @@ impl Default for MemTable {
 	}
 }
 
-/// Releases a `MemTable` reservation on drop. Used by `MemTable::add` to ensure
-/// the reservation is freed even if `apply_batch_to_memtable` returns an error
+/// Releases a `MemTable` reservation on drop. Used by `MemTable::add_owned` to ensure
+/// the reservation is freed even if `add_owned` returns an error
 /// (which should not happen after a successful `try_reserve`, but the guard
 /// keeps the contract panic-safe and `?`-safe).
 struct ReservationGuard<'a> {
@@ -316,7 +316,7 @@ impl MemTable {
 		bytes <= avail
 	}
 
-	/// Whether a batch needing `bytes` would be accepted by `add` right now.
+	/// Whether a batch needing `bytes` would be accepted by `add_owned` right now.
 	///
 	/// Exact when nothing else is inserting concurrently, which is the case for the
 	/// commit flusher: it is the only writer of the active memtable.
@@ -359,36 +359,15 @@ impl MemTable {
 		self.reserved.fetch_sub(bytes, Ordering::AcqRel);
 	}
 
-	/// Applies a batch of operations to the memtable **atomically**.
-	///
-	/// Returns `Err(ArenaFull)` if the batch will not fit; in that case the
-	/// memtable state is unchanged and the caller may rotate and retry on a
-	/// fresh memtable. On `Ok(())` every entry has been inserted.
-	///
-	/// The atomicity is provided by an upfront `try_reserve` call using a
-	/// worst-case upper bound (`Batch::memtable_size_estimate`); after the
-	/// reservation succeeds, the per-entry inserts cannot run out of space.
-	///
-	/// # Arguments
-	/// * `batch` - The batch of operations to apply
+	#[cfg(test)]
 	pub(crate) fn add(&self, batch: &Batch) -> Result<()> {
-		let needed = batch.memtable_size_estimate();
-		self.try_reserve(needed)?;
-		let _guard = ReservationGuard {
-			memtable: self,
-			bytes: needed,
-		};
-		self.note_vlog_pointers(batch);
-		let highest_seq_num = self.apply_batch_to_memtable(batch)?;
-		self.update_latest_sequence_number(highest_seq_num);
-		Ok(())
+		self.add_owned(&mut batch.clone(), batch.memtable_size_estimate())
 	}
 
-	/// As [`add`](Self::add), but moves the keys and values of `batch` into the memtable
-	/// instead of cloning them, and takes the batch's `memtable_size_estimate` from the caller,
-	/// which has already computed it.
+	/// Atomically reserve the supplied worst-case estimate, then move keys and values into the
+	/// arena.
 	///
-	/// On `Err(ArenaFull)` the batch is untouched, as with `add`. On `Ok(())` its entries are
+	/// On `Err(ArenaFull)` the batch is untouched. On `Ok(())` its entries are
 	/// spent: their keys are empty and their values `None`, and only `count()` is still
 	/// meaningful. Any other error means the estimate drifted from the arena after a successful
 	/// reservation, which cannot happen. It is `Error::Other`, not `ArenaFull`: the pipeline
@@ -436,8 +415,8 @@ impl MemTable {
 		Ok(())
 	}
 
-	/// Lowers `min_vlog_file_id` to the smallest file `batch` points into. `add` and `add_owned`
-	/// run it before the entries are inserted, so a pointer is never in the memtable without the
+	/// Lowers `min_vlog_file_id` to the smallest file `batch` points into. `add_owned`
+	/// runs it before the entries are inserted, so a pointer is never in the memtable without the
 	/// minimum covering it. The commit pipeline runs it for a batch it logged and did not apply:
 	/// recovery replays the record, and the memtable keeps the files it points into for as long
 	/// as the WAL segment of that record may be replayed. The end key of a range delete is not a
@@ -452,70 +431,6 @@ impl MemTable {
 			.map(|pointer| pointer.file_id);
 		if let Some(file_id) = files.min() {
 			self.min_vlog_file_id.fetch_min(file_id, Ordering::Release);
-		}
-	}
-
-	/// Applies the batch of operations to the in-memory table (memtable).
-	/// Returns (total_record_size, highest_seq_num_used).
-	fn apply_batch_to_memtable(&self, batch: &Batch) -> Result<u64> {
-		// Pre-allocate empty value Bytes for delete operations to avoid repeated
-		// allocations
-		let empty_val = Value::new();
-
-		// Process entries with pre-encoded ValueLocations
-		for (_i, entry, current_seq_num, _timestamp) in batch.entries_with_seq_nums()? {
-			if entry.kind == InternalKeyKind::RangeDelete {
-				let end_key = entry.value.clone().unwrap_or_default();
-				self.range_deletions.write().push((
-					entry.key.clone(),
-					end_key.clone(),
-					current_seq_num,
-				));
-				self.has_range_deletions.store(true, Ordering::Release);
-			}
-
-			let ikey = InternalKey::new(entry.key.clone(), current_seq_num, entry.kind);
-
-			// Use the value directly (cheap Bytes clone), or reuse empty value for deletes
-			let val = if let Some(encoded_value) = &entry.value {
-				encoded_value.clone()
-			} else {
-				// For delete operations, reuse the pre-allocated empty value
-				empty_val.clone()
-			};
-
-			self.insert_into_memtable(&ikey, &val)?;
-		}
-
-		// Get the highest sequence number used from the batch
-		let highest_seq_num = batch.get_highest_seq_num();
-
-		Ok(highest_seq_num)
-	}
-
-	/// Inserts a key-value pair into the memtable.
-	///
-	/// `MemTable::add` reserves arena space via `try_reserve` before calling this,
-	/// so `ArenaFull` here would indicate the size estimator drifted from
-	/// artmap's `max_insert_bytes`. We assert in debug, and fall through to
-	/// returning `ArenaFull` in release so the upstream rotate-and-retry path stays
-	/// as a safety net rather than corrupting state via panic.
-	fn insert_into_memtable(&self, key: &InternalKey, value: &Value) -> Result<()> {
-		let trailer = (key.seq_num() << 8) | (key.kind() as u64);
-		match self.map.try_insert(key.user_key.clone(), trailer, value.clone()) {
-			Ok(()) => {
-				self.value_bytes.fetch_add(value.len() as u64, Ordering::AcqRel);
-				Ok(())
-			}
-			Err(_) => {
-				debug_assert!(
-					false,
-					"ArenaFull inside insert_into_memtable after a successful try_reserve; \
-					memtable_size_estimate is out of sync with the artmap arena"
-				);
-				tracing::error!("ArenaFull after reservation; memtable size estimator drift");
-				Err(crate::Error::ArenaFull)
-			}
 		}
 	}
 
@@ -589,12 +504,6 @@ impl MemTable {
 				iter.next()?;
 			}
 
-			// Flush range deletions into the SSTable metadata so they persist across restarts
-			let rd = self.range_deletions.read();
-			for (start, end, seq) in rd.iter() {
-				table_writer.add_range_deletion(start.clone(), end.clone(), *seq);
-			}
-
 			table_writer.finish()?;
 		}
 
@@ -611,11 +520,6 @@ impl MemTable {
 		let file_size = file.size()?;
 
 		let created_table = Arc::new(Table::new(table_id, lsm_opts, file, file_size)?);
-		let rd = self.range_deletions.read();
-		if !rd.is_empty() {
-			created_table.range_deletions.write().extend(rd.clone());
-			created_table.has_range_deletions.store(true, Ordering::Release);
-		}
 		Ok((created_table, bptree_entries))
 	}
 
