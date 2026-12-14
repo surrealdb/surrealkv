@@ -412,12 +412,8 @@ impl Transaction {
 
 		// Get the current visible sequence number as our start point. Read
 		// after the window, so every commit at or below it is visible here.
-		let start_seq_num = core.seq_num();
-
-		let mut snapshot = None;
-		if !mode.is_write_only() {
-			snapshot = Some(Snapshot::new(Arc::clone(&core), start_seq_num));
-		}
+		let snapshot = (!mode.is_write_only()).then(|| Snapshot::new(Arc::clone(&core)));
+		let start_seq_num = snapshot.as_ref().map_or_else(|| core.seq_num(), |s| s.seq_num);
 
 		Ok(Self {
 			mode,
